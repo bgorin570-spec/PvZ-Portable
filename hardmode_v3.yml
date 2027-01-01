@@ -1,0 +1,167 @@
+name: Hard Mode v3 (Android)
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Patch hard mode
+        shell: python {0}
+        run: |
+          import pathlib, re
+
+          def inject(signature, make_code):
+              for path in pathlib.Path("src").rglob("*.cpp"):
+                  text = path.read_text(encoding="utf-8", errors="surrogateescape")
+                  m = re.search(r"^[\w \t]*\b" + signature + r"\s*\(([^)]*)\)[^{;]*\{", text, re.M)
+                  if not m:
+                      continue
+                  args = [a.split("=")[0].split()[-1].lstrip("*&") for a in m.group(1).split(",") if a.strip()]
+                  text = text[:m.end()] + "\n" + make_code(args) + text[m.end():]
+                  path.write_text(text, encoding="utf-8", errors="surrogateescape")
+                  print("OK:", signature, "->", path)
+                  return
+              raise SystemExit("Не найдена функция " + signature)
+
+          # ===== БАЛАНС =====
+          # уровень приключения: 1-2 это 2, 5-10 это 50; в мини-играх считаем 25
+          LEVEL = "int lv = (z->mBoard && z->mBoard->mLevel > 0) ? z->mBoard->mLevel : 25; if (lv > 50) lv = 50;"
+
+          inject("Zombie::ZombieInitialize", lambda a: """
+              struct HardHp { Zombie* z; ~HardHp() {
+                  %s
+                  double body = lv > 5 ? 1.0 + (lv - 5) * 0.008 : 1.0;
+                  double armor = 1.1 + lv * 0.008;
+                  if (static_cast<int>(z->mZombieType) == 25) body = armor = 1.3;
+                  auto up = [](auto& v, double k) { if (v > 0) v = static_cast<int>(v * k); };
+                  up(z->mBodyHealth, body); up(z->mBodyMaxHealth, body);
+                  up(z->mHelmHealth, armor); up(z->mHelmMaxHealth, armor);
+                  up(z->mShieldHealth, armor); up(z->mShieldMaxHealth, armor);
+                  up(z->mFlyingHealth, armor); up(z->mFlyingMaxHealth, armor);
+              } } hardHp{this};
+          """ % LEVEL)
+
+          # зомби с 2-х уровней главы 2 (уровень 12+) ходят быстрее
+          inject("Zombie::PickRandomSpeed", lambda a: """
+              struct HardSpeed { Zombie* z; ~HardSpeed() {
+                  %s
+                  if (lv >= 12) { z->mVelX *= 1.12f; z->UpdateAnimSpeed(); }
+              } } hardSpeed{this};
+          """ % LEVEL)
+
+          # растения: стреляют и дают солнце быстрее, орехи крепче
+          inject("Plant::PlantInitialize", lambda a: """
+              struct BuffPlant { Plant* p; ~BuffPlant() {
+                  if (p->mLaunchRate > 0) p->mLaunchRate = p->mLaunchRate * 85 / 100;
+                  int id = static_cast<int>(p->mSeedType);
+                  if (id == 3 || id == 23 || id == 30) {
+                      p->mPlantHealth = p->mPlantHealth * 3 / 2;
+                      p->mPlantMaxHealth = p->mPlantMaxHealth * 3 / 2;
+                  }
+              } } buffPlant{this};
+          """)
+
+          def plant(name, result):
+              def code(a):
+                  seed, imitater = a[0], a[1]
+                  return f"""
+              static thread_local bool hardInside = false;
+              if (!hardInside) {{
+                  hardInside = true;
+                  int v = Plant::{name}({seed}, {imitater});
+                  hardInside = false;
+                  int id = static_cast<int>({seed});
+                  if (id == 48 && static_cast<int>({imitater}) >= 0) id = static_cast<int>({imitater});
+                  {result}
+              }}
+          """
+              inject("Plant::" + name, code)
+
+          # скидки: морозный горох, жвачка, кактус, раздвоенный, тройной, арбуз, гатлинг, мрак-гриб, рогоз, пушка
+          plant("GetCost", """switch (id) {
+                      case 5: case 6: case 18: case 39: case 42: case 43: return v - 25;
+                      case 26: case 28: return v - 25;
+                      case 40: case 47: return v - 50;
+                      default: return v; }""")
+          # орехи и мина перезаряжаются быстрее, бомбы тоже
+          plant("GetRefreshTime", """if (id == 3 || id == 4 || id == 23 || id == 30) return v * 7 / 10;
+                  if (id == 2 || id == 17 || id == 20) return v * 8 / 10;
+                  return v;""")
+
+          # с уровня 21 волны идут чуть чаще
+          inject("Board::UpdateZombieSpawning", lambda a: """
+              struct HardWave { Board* b; int before; ~HardWave() {
+                  int now = b->mZombieCountDown;
+                  if (b->mLevel > 20 && now > before + 5 && now > 1000) {
+                      b->mZombieCountDown = now * 85 / 100;
+                      b->mZombieCountDownStart = b->mZombieCountDown;
+                  }
+              } } hardWave{this, mZombieCountDown};
+          """)
+
+          # ===== v3: особые зомби. Метка особого зомби: его размер (0.75 или 1.3) =====
+          inject("Zombie::ZombieInitialize", lambda a: """
+              struct Special { Zombie* z; int wave; ~Special() {
+                  static int lastWave = -1;
+                  %s
+                  if (static_cast<int>(z->mZombieType) != 0 || wave < 0 || wave == lastWave) return;
+                  if (lv < 6 || z->mScaleZombie != 1.0f || rand() %% 4 != 0) return;
+                  lastWave = wave;
+                  bool fat = lv >= 11 && rand() %% 2 == 0;
+                  z->mScaleZombie = fat ? 1.3f : 0.75f;
+                  z->mBodyHealth = z->mBodyMaxHealth = fat ? z->mBodyMaxHealth * 5 / 2 : 200;
+                  z->PickRandomSpeed();
+              } } special{this, %s};
+          """ % (LEVEL, a[-1]))
+
+          inject("Zombie::PickRandomSpeed", lambda a: """
+              struct SpecialSpeed { Zombie* z; ~SpecialSpeed() {
+                  if (z->mScaleZombie == 0.75f) { z->mVelX *= 1.5f; z->UpdateAnimSpeed(); }
+                  if (z->mScaleZombie == 1.3f) { z->mVelX *= 0.7f; z->UpdateAnimSpeed(); }
+              } } specialSpeed{this};
+          """)
+
+          # с 1-3 в каждой третьей волне на одного зомби больше
+          inject("Board::SpawnZombieWave", lambda a: """
+              struct HardMore { Board* b; ~HardMore() {
+                  if (b->mLevel >= 3 && b->mCurrentWave %% 3 == 2)
+                      b->AddZombie(static_cast<ZombieType>(0), b->mCurrentWave);
+              } } hardMore{this};
+          """.replace("%%", "%"))
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Tools and vcpkg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool
+          git clone https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
+          $G :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Sign APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          echo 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 | base64 -d > k.p12
+          mkdir out
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+          "$BT/apksigner" sign --ks k.p12 --ks-type PKCS12 --ks-key-alias k --ks-pass pass:android --out out/PvZ-HardMode.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PvZ-HardMode-v3
+          path: out/*.apk
