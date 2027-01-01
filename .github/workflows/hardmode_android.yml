@@ -1,0 +1,107 @@
+name: Hard Mode (Android)
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Patch hard mode
+        shell: python {0}
+        run: |
+          import pathlib, re
+
+          # ===== НАСТРОЙКИ =====
+          ZOMBIE_HP, BOSS_HP = 2.0, 1.5
+          PLANT_COST, RECHARGE, WAVE_DELAY = 1.25, 1.5, 0.65
+
+          def inject(signature, make_code):
+              for path in pathlib.Path("src").rglob("*.cpp"):
+                  text = path.read_text(encoding="utf-8", errors="surrogateescape")
+                  m = re.search(r"^[\w \t]*\b" + signature + r"\s*\(([^)]*)\)[^{;]*\{", text, re.M)
+                  if not m:
+                      continue
+                  args = [a.split("=")[0].split()[-1].lstrip("*&") for a in m.group(1).split(",") if a.strip()]
+                  text = text[:m.end()] + "\n" + make_code(args) + text[m.end():]
+                  path.write_text(text, encoding="utf-8", errors="surrogateescape")
+                  print("OK:", signature, "->", path)
+                  return
+              raise SystemExit("Не найдена функция " + signature + ": код проекта изменился")
+
+          inject("Zombie::ZombieInitialize", lambda a: f"""
+              struct HardHp {{ Zombie* z; ~HardHp() {{
+                  double k = static_cast<int>(z->mZombieType) == 25 ? {BOSS_HP} : {ZOMBIE_HP};
+                  auto up = [k](auto& v) {{ if (v > 0) v = static_cast<int>(v * k); }};
+                  up(z->mBodyHealth); up(z->mBodyMaxHealth);
+                  up(z->mHelmHealth); up(z->mHelmMaxHealth);
+                  up(z->mShieldHealth); up(z->mShieldMaxHealth);
+                  up(z->mFlyingHealth); up(z->mFlyingMaxHealth);
+              }} }} hardHp{{this}};
+          """)
+
+          def plant(name, result):
+              def code(a):
+                  seed, imitater = a[0], a[1]
+                  return f"""
+              static thread_local bool hardInside = false;
+              if (!hardInside) {{
+                  hardInside = true;
+                  int v = Plant::{name}({seed}, {imitater});
+                  hardInside = false;
+                  int id = static_cast<int>({seed});
+                  if (id == 48 && static_cast<int>({imitater}) >= 0) id = static_cast<int>({imitater});
+                  {result}
+              }}
+          """
+              inject("Plant::" + name, code)
+
+          # подсолнух (1), дымо-гриб (8) и солнце-гриб (9) не дорожают
+          plant("GetCost", f"""if (id == 1 || id == 8 || id == 9 || v <= 0) return v;
+                  return (static_cast<int>(v * {PLANT_COST}) + 24) / 25 * 25;""")
+          plant("GetRefreshTime", f"return static_cast<int>(v * {RECHARGE});")
+
+          inject("Board::UpdateZombieSpawning", lambda a: f"""
+              struct HardWave {{ Board* b; int before; ~HardWave() {{
+                  int now = b->mZombieCountDown;
+                  if (now > before + 5 && now > 1000) {{
+                      b->mZombieCountDown = static_cast<int>(now * {WAVE_DELAY});
+                      b->mZombieCountDownStart = b->mZombieCountDown;
+                  }}
+              }} }} hardWave{{this, mZombieCountDown}};
+          """)
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Tools and vcpkg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool
+          git clone https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          if [ -f gradlew ]; then chmod +x gradlew; G=./gradlew; else G=gradle; fi
+          $G :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Sign APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          keytool -genkeypair -keystore k.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=HardMode
+          mkdir out
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+          "$BT/apksigner" sign --ks k.jks --ks-pass pass:android --out out/PvZ-HardMode.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PvZ-HardMode-Android
+          path: out/*.apk
