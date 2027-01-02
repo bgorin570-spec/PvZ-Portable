@@ -1,0 +1,374 @@
+name: Hard Mode v9 (Android)
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Tools and vcpkg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config autoconf automake libtool
+          git clone https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+
+      - name: Patch and build
+        shell: python {0}
+        run: |
+          import pathlib, re, subprocess, os
+
+          def inject(signature, make_code):
+              for path in pathlib.Path("src").rglob("*.cpp"):
+                  text = path.read_text(encoding="utf-8", errors="surrogateescape")
+                  m = re.search(r"^[\w \t*&]*\b" + signature + r"\s*\(([^)]*)\)[^{;]*\{", text, re.M)
+                  if not m:
+                      continue
+                  args = [a.split("=")[0].split()[-1].lstrip("*&") for a in m.group(1).split(",") if a.strip()]
+                  text = text[:m.end()] + "\n" + make_code(args) + text[m.end():]
+                  if "#include <random>" not in text:
+                      text = "#include <random>\n#include <algorithm>\n#include <vector>\n" + text
+                  path.write_text(text, encoding="utf-8", errors="surrogateescape")
+                  return
+              raise RuntimeError("не найдена функция " + signature)
+
+          def build():
+              r = subprocess.run([GRADLE, ":app:assembleRelease"], cwd="android", capture_output=True, text=True, errors="replace")
+              print(r.stdout, r.stderr, flush=True)
+              return r.returncode == 0, r.stdout + r.stderr
+
+          LEVEL = "int lv = (z->mBoard && z->mBoard->mLevel > 0) ? z->mBoard->mLevel : 25; if (lv > 50) lv = 50;"
+          # особые зомби различаются размером
+          IS = "auto is = [](float s, float k) { return s > k - 0.01f && s < k + 0.01f; };"
+          RNG = "static std::mt19937 gen{std::random_device{}()};"
+
+          # ================= ОСНОВА =================
+          def core():
+              inject("Zombie::ZombieInitialize", lambda a: """
+              struct Hard { Zombie* z; int wave; ~Hard() {
+                  %s
+                  %s
+                  static int lastWave = -1, inWave = 0, shown = 0, shownLv = 0;
+                  int type = static_cast<int>(z->mZombieType);
+                  double k = 1.0 + lv * 0.006, armor = type == 2 ? 1.0 : k;
+                  if (type == 25) k = armor = 1.25;
+                  if (type == 9) k *= 2.0;                       // подтанцовка танцора крепче
+                  auto up = [](auto& v, double m) { if (v > 0) v = static_cast<int>(v * m); };
+                  up(z->mBodyHealth, k); up(z->mBodyMaxHealth, k);
+                  up(z->mHelmHealth, armor); up(z->mHelmMaxHealth, armor);
+                  up(z->mShieldHealth, armor); up(z->mShieldMaxHealth, armor);
+                  up(z->mFlyingHealth, armor); up(z->mFlyingMaxHealth, armor);
+                  if (type != 0 || z->mScaleZombie != 1.0f) return;
+                  // спринтер, камикадзе, толстяк, вампир, командир, матрёшка, ледяной
+                  static const float size[7] = {0.7f, 0.8f, 1.35f, 0.95f, 1.1f, 1.25f, 1.05f};
+                  static const int from[7] = {3, 4, 6, 7, 8, 9, 10};
+                  int open = 0; while (open < 7 && lv >= from[open]) ++open;
+                  if (!open) return;
+                  if (wave == -2) {                              // предпросмотр: по одному каждого
+                      if (shownLv != lv) { shown = 0; shownLv = lv; }
+                      if (shown < open) z->mScaleZombie = size[shown++];
+                      return;
+                  }
+                  if (wave < 0) return;
+                  shown = 0;
+                  if (wave != lastWave) { lastWave = wave; inWave = 0; }
+                  if (inWave >= 2 || (inWave == 1 && gen() %% 2 == 0)) return;
+                  ++inWave;
+                  int kind = gen() %% open;
+                  z->mScaleZombie = size[kind];
+                  static const int percent[7] = {0, 100, 200, 120, 130, 150, 120};
+                  z->mBodyHealth = z->mBodyMaxHealth = kind == 0 ? 300 : z->mBodyMaxHealth * percent[kind] / 100;
+                  z->PickRandomSpeed();
+              } } hard{this, %s};
+          """ % (LEVEL, RNG, a[-1]))
+
+              inject("Zombie::PickRandomSpeed", lambda a: """
+              struct Speed { Zombie* z; ~Speed() {
+                  %s
+                  %s
+                  float k = lv >= 6 ? 1.1f : 1.0f;
+                  if (is(z->mScaleZombie, 0.7f)) k = 3.0f;
+                  if (is(z->mScaleZombie, 1.35f)) k = 0.75f;
+                  if (k != 1.0f) { z->mVelX *= k; z->UpdateAnimSpeed(); }
+              } } speed{this};
+          """ % (LEVEL, IS))
+
+              inject("Zombie::UpdateZombiePolevaulter", lambda a: """
+              struct Jump { Zombie* z; bool inVault; float x; ~Jump() {
+                  using Phase = decltype(z->mZombiePhase);
+                  if (inVault && z->mZombiePhase == Phase::PHASE_POLEVAULTER_POST_VAULT
+                      && x - z->mPosX > 100.0f && z->mPosX > 100.0f) z->mPosX -= 80.0f;
+              } } jump{this, mZombiePhase == decltype(mZombiePhase)::PHASE_POLEVAULTER_IN_VAULT, mPosX};
+          """)
+
+              inject("Plant::PlantInitialize", lambda a: """
+              struct Buff { Plant* p; ~Buff() {
+                  int id = static_cast<int>(p->mSeedType);
+                  if (id == 4) p->mStateCountdown = 10;
+                  if (id == 3 || id == 23 || id == 30) {
+                      p->mPlantHealth = p->mPlantHealth * 5 / 4;
+                      p->mPlantMaxHealth = p->mPlantMaxHealth * 5 / 4;
+                  }
+              } } buff{this};
+          """)
+
+              def pea(a):
+                  x, y, order, row, kind = a
+                  return f"""
+              static thread_local bool inside = false;
+              if (!inside && static_cast<int>({kind}) <= 1) {{
+                  static std::mt19937 gen{{std::random_device{{}}()}};
+                  static std::vector<int> bag;
+                  if (bag.empty()) {{
+                      bag = {{1,2,2,2,3,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};
+                      std::shuffle(bag.begin(), bag.end(), gen);
+                  }}
+                  int roll = bag.back(); bag.pop_back();
+                  bool snow = static_cast<int>({kind}) == 1;
+                  int shot = roll == 1 ? 3 : (snow && roll == 3) ? 12 : -1;
+                  bool fire = !snow && roll >= 2;
+                  if (shot >= 0 || fire) {{
+                      Plant::PreloadPlantResources(static_cast<SeedType>(shot == 3 ? 39 : shot == 12 ? 34 : 22));
+                      inside = true;
+                      Projectile* p = Board::AddProjectile({x}, {y}, {order}, {row},
+                          shot >= 0 ? static_cast<ProjectileType>(shot) : {kind});
+                      inside = false;
+                      if (fire) p->ConvertToFireball(100);
+                      return p;
+                  }}
+              }}
+          """
+              inject("Board::AddProjectile", pea)
+
+              def plant(name, result):
+                  def code(a):
+                      return f"""
+              static thread_local bool inside = false;
+              if (!inside) {{
+                  inside = true;
+                  int v = Plant::{name}({a[0]}, {a[1]});
+                  inside = false;
+                  int id = static_cast<int>({a[0]});
+                  if (id == 48 && static_cast<int>({a[1]}) >= 0) id = static_cast<int>({a[1]});
+                  {result}
+              }}
+          """
+                  inject("Plant::" + name, code)
+
+              # подсолнух, ночные грибы, повторитель (7) и чомпер (6) без наценки
+              plant("GetCost", "return (id == 1 || id == 6 || id == 7 || id == 8 || id == 9 || v <= 0) ? v : v + 25;")
+              plant("GetRefreshTime", """if (id == 1) return v;
+                  if (id == 2 || id == 14 || id == 15 || id == 17 || id == 20) return v * 3 / 2;
+                  return v * 13 / 10;""")
+
+              inject("Board::UpdateZombieSpawning", lambda a: """
+              struct Wave { Board* b; int before; ~Wave() {
+                  int now = b->mZombieCountDown;
+                  if (b->mLevel > 5 && now > before + 5 && now > 1000) {
+                      b->mZombieCountDown = now * 8 / 10;
+                      b->mZombieCountDownStart = b->mZombieCountDown;
+                  }
+              } } wave{this, mZombieCountDown};
+          """)
+
+              inject("Board::SpawnZombieWave", lambda a: """
+              struct More { Board* b; int wave; ~More() {
+                  if (b->mLevel < 3 || wave < 1) return;
+                  bool late = b->mLevel >= 11;
+                  b->AddZombie(static_cast<ZombieType>(0), wave);   // чтобы в волне точно был особый
+                  if (late && wave % 4 == 0) b->AddZombie(static_cast<ZombieType>(2), wave);
+              } } more{this, mCurrentWave};
+          """)
+
+          # ================= СПОСОБНОСТИ (каждая отдельно) =================
+          def simple(signature, code):
+              return lambda: inject(signature, lambda a: code)
+
+          # перебор всех зомби или растений: два способа, подойдёт тот, что скомпилируется
+          def loop(style, pool, kind, var, body):
+              if style == 0:
+                  return "%s* %s = nullptr; while (mBoard->%s.IterateNext(%s)) { %s }" % (kind, var, pool, var, body)
+              return ("auto asPtr = [](auto&& v) { if constexpr (std::is_pointer_v<std::remove_cvref_t<decltype(v)>>) return v; else return &v; };\n"
+                      "for (auto&& item : mBoard->%s) { %s* %s = asPtr(item); %s }" % (pool, kind, var, body))
+
+          def kamikaze(style):
+              body = """float dx = plant->mX - mPosX;
+                  if (!plant->mDead && plant->mRow == mRow && dx > -90.0f && dx < 60.0f) {
+                      plant->mPlantHealth -= 300;
+                      if (plant->mPlantHealth <= 0) plant->Die();
+                  }"""
+              return simple("Zombie::DieNoLoot", "{ %s\n if (mBoard && !mDead && mFromWave >= 0 && is(mScaleZombie, 0.8f)) { %s } }\n"
+                            % (IS, loop(style, "mPlants", "Plant", "plant", body)))
+
+          def commander(style):
+              body = """if (other != this && !other->mDead && other->mRow == mRow && !other->mIsEating && other->mHasHead && other->mFromWave >= 0)
+                      other->mPosX -= 0.04f;"""
+              return simple("Zombie::Update", "{ %s\n if (mBoard && !mDead && mFromWave >= 0 && mHasHead && is(mScaleZombie, 1.1f)) { %s } }\n"
+                            % (IS, loop(style, "mZombies", "Zombie", "other", body)))
+
+          def colors(function, getter):
+              return simple(function, """
+              {
+                  %s
+                  auto* r = mApp->%s(mBodyReanimID);
+                  if (r) {
+                      using C = std::remove_reference_t<decltype(r->mColorOverride)>;
+                      float s = mScaleZombie;
+                      if (is(s, 0.7f)) r->mColorOverride = C(255, 255, 90);
+                      if (is(s, 0.8f)) r->mColorOverride = C(255, 90, 90);
+                      if (is(s, 1.35f)) r->mColorOverride = C(200, 150, 110);
+                      if (is(s, 0.95f)) r->mColorOverride = C(200, 80, 160);
+                      if (is(s, 1.1f)) r->mColorOverride = C(255, 190, 0);
+                      if (is(s, 1.25f)) r->mColorOverride = C(110, 255, 110);
+                      if (is(s, 1.05f)) r->mColorOverride = C(110, 190, 255);
+                  }
+              }
+          """ % (IS, getter))
+
+          FEATURES = {
+          "Картошка 3x3": simple("Plant::DoSpecial", """
+              if (static_cast<int>(mSeedType) == 4)
+                  mBoard->KillAllZombiesInRadius(mRow, mX + mWidth / 2 - 20, mY + mHeight / 2, 115, 1, false, 127);
+          """),
+          "Стенорех взрывается, высокий орех лечится, чомпер быстрее": simple("Plant::Update", """
+              struct Skill { Plant* p; ~Skill() {
+                  static std::mt19937 gen{std::random_device{}()};
+                  int id = static_cast<int>(p->mSeedType);
+                  if (id == 6 && p->mStateCountdown > 1) p->mStateCountdown--;
+                  if (id == 23 && p->mPlantHealth > 0 && p->mPlantHealth < p->mPlantMaxHealth && gen() % 10 == 0)
+                      p->mPlantHealth += 3;
+                  if (id == 3 && p->mStateCountdown != -1 && p->mPlantHealth > 0 && p->mPlantHealth < p->mPlantMaxHealth / 2) {
+                      p->mStateCountdown = -1;
+                      if (gen() % 10 < 3) {
+                          p->mBoard->KillAllZombiesInRadius(p->mRow, p->mX + p->mWidth / 2, p->mY + p->mHeight / 2, 115, 1, true, 127);
+                          p->Die();
+                      }
+                  }
+              } } skill{this};
+          """),
+          "Подсолнух: двойное солнце": simple("Plant::UpdateProductionPlant", """
+              struct Sun { Plant* p; int before; ~Sun() {
+                  static std::mt19937 gen{std::random_device{}()};
+                  int id = static_cast<int>(p->mSeedType);
+                  if ((id == 1 || id == 41) && p->mLaunchCounter > before && gen() % 5 == 0)
+                      p->mBoard->AddCoin(p->mX, p->mY, CoinType::COIN_SUN, CoinMotion::COIN_MOTION_FROM_PLANT);
+              } } sun{this, mLaunchCounter};
+          """),
+          "Ведро бежит без ведра": simple("Zombie::DropHelm", """
+              struct Rage { Zombie* z; ~Rage() {
+                  if (static_cast<int>(z->mZombieType) == 4) { z->mVelX *= 1.6f; z->UpdateAnimSpeed(); }
+              } } rage{this};
+          """),
+          "Дверь бежит без двери": simple("Zombie::DropShield", """
+              struct Rage { Zombie* z; ~Rage() {
+                  if (static_cast<int>(z->mZombieType) == 6) { z->mVelX *= 1.6f; z->UpdateAnimSpeed(); }
+              } } rage{this};
+          """),
+          "Газетчик в ярости быстрее": simple("Zombie::UpdateZombieNewspaper", """
+              struct Mad { Zombie* z; bool was; ~Mad() {
+                  bool now = z->mZombiePhase == decltype(z->mZombiePhase)::PHASE_NEWSPAPER_MAD;
+                  if (now && !was) { z->mVelX *= 1.4f; z->UpdateAnimSpeed(); }
+              } } mad{this, mZombiePhase == decltype(mZombiePhase)::PHASE_NEWSPAPER_MAD};
+          """),
+          "Гаргантюа: два бесёнка": simple("Zombie::UpdateZombieGargantuar", """
+              struct Imps { Zombie* z; bool had; ~Imps() {
+                  if (had && !z->mHasObject && z->mBoard) {
+                      Zombie* imp = z->mBoard->AddZombieInRow(static_cast<ZombieType>(24), z->mRow, z->mFromWave);
+                      if (imp) imp->mPosX = z->mPosX - 120.0f;
+                  }
+              } } imps{this, static_cast<bool>(mHasObject)};
+          """),
+          "Вампир и ледяной": lambda: inject("Zombie::EatPlant", lambda a: """
+              %s
+              if (is(mScaleZombie, 0.95f) && mBodyHealth > 0 && mBodyHealth < mBodyMaxHealth) {
+                  %s
+                  if (gen() %% 10 == 0) mBodyHealth += 3;
+              }
+              if (is(mScaleZombie, 1.05f) && %s && %s->mLaunchCounter < 300) %s->mLaunchCounter = 300;
+          """ % (IS, RNG, a[0], a[0], a[0])),
+          "Камикадзе": [kamikaze(style) for style in (0, 1)],
+          "Матрёшка": simple("Zombie::DieNoLoot", """
+              {
+              %s
+              if (mBoard && !mDead && mFromWave >= 0 && is(mScaleZombie, 1.25f)) {
+                  for (int i = 0; i < 2; ++i) {
+                      Zombie* child = mBoard->AddZombieInRow(static_cast<ZombieType>(0), mRow, mFromWave);
+                      if (!child) continue;
+                      child->mScaleZombie = 1.0f;
+                      child->PickRandomSpeed();
+                      child->mBodyHealth = child->mBodyMaxHealth = 150;
+                      child->mPosX = mPosX + i * 35.0f;
+                  }
+              }
+              }
+          """ % IS),
+          "Командир ускоряет линию": [commander(style) for style in (0, 1)],
+          "Цвета особых зомби": [colors(name, get) for name in ("Zombie::Draw", "Zombie::DrawReanim", "Zombie::UpdateReanim")
+                                 for get in ("ReanimationTryToGet", "ReanimationGet")],
+          "Солнце с убитых зомби": simple("Zombie::DropLoot", """
+              {
+                  static std::mt19937 gen{std::random_device{}()};
+                  if (mBoard && gen() % 10 == 0)
+                      mBoard->AddCoin(static_cast<int>(mPosX) + 40, mY + 60, CoinType::COIN_SUN, CoinMotion::COIN_MOTION_FROM_PLANT);
+              }
+          """),
+          }
+
+          # ================= СБОРКА =================
+          GRADLE = "./gradlew" if os.path.exists("android/gradlew") else "gradle"
+          if GRADLE == "./gradlew":
+              os.chmod("android/gradlew", 0o755)
+          mf = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          mf.write_text(re.sub(r'android:label="[^"]*"', 'android:label="PvZ HARD v9"', mf.read_text(encoding="utf-8")), encoding="utf-8")
+          core()
+          if not build()[0]:
+              raise SystemExit("Основа не собралась")
+
+          report, dirty = [], False
+          for name, variants in FEATURES.items():
+              errors = []
+              for apply in variants if isinstance(variants, list) else [variants]:
+                  saved = {p: p.read_bytes() for p in pathlib.Path("src").rglob("*.cpp")}
+                  try:
+                      apply()
+                      ok, output = build()
+                  except RuntimeError as error:
+                      ok, output = False, "error: " + str(error)
+                  if ok:
+                      break
+                  errors += [line.split("/src/")[-1] for line in output.splitlines() if "error:" in line][:1]
+                  for p, data in saved.items():
+                      if p.read_bytes() != data:
+                          p.write_bytes(data)
+              dirty = not ok
+              report.append(("✅ " if ok else "❌ ") + name)
+              if not ok:
+                  report += ["    `" + e + "`" for e in dict.fromkeys(errors)]
+              print(report[-1], flush=True)
+          if dirty and not build()[0]:
+              raise SystemExit("Финальная сборка не удалась")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("## Что попало в игру\n\n" + "".join("- " + line + "\n" for line in report))
+
+      - name: Sign APK
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)
+          echo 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 | base64 -d > k.p12
+          mkdir out
+          "$BT/zipalign" -f -p 4 "$APK" aligned.apk
+          "$BT/apksigner" sign --ks k.p12 --ks-type PKCS12 --ks-key-alias k --ks-pass pass:android --out out/PvZ-HardMode.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PvZ-HardMode-v9
+          path: out/*.apk
